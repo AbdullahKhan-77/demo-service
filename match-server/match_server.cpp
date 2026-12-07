@@ -1,6 +1,6 @@
 // match_server.cpp
 // =============================================================================
-// A small but complete match server, used to demo Roota's C++ crash handler.
+// A small but complete match server for team-based capture-point matches.
 //
 // What it does, in order:
 //   1. Reads configuration from command-line flags and environment variables.
@@ -11,15 +11,8 @@
 //   5. Updates ratings and saves every match result to the database through a
 //      connection pool, then prints metrics.
 //
-// It contains one real bug. Config::init() returns early when the DB_URL
-// environment variable is not set, so Config::db is never created. Nothing
-// touches the database until the first match result is saved, and at that
-// point ConnectionPool::acquire() reads through the null pointer and the
-// process crashes with SIGSEGV. Run it without DB_URL to reproduce.
-//
 // Build (Linux / WSL):  g++ -g -O0 -o build/match_server match_server.cpp
-// Run:                  mkdir -p logs && ./build/match_server
-// Run without the bug:  DB_URL=memory://local ./build/match_server
+// Run:                  mkdir -p logs && DB_URL=memory://local ./build/match_server
 // =============================================================================
 
 #include "debugai_handler.h"
@@ -344,7 +337,7 @@ struct Config {
         db_url = env ? trim(env) : "";
         if (db_url.empty()) {
             log_warn("config", "DB_URL is not set");
-            return;  // returns before db is created, so db stays null
+            return;
         }
         db = new Database(db_url, pool_size);
         log_info("config", "database ready at " + db_url);
