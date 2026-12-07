@@ -1,12 +1,12 @@
-#ifndef DEBUGAI_HANDLER_H
-#define DEBUGAI_HANDLER_H
+#ifndef ROOTA_HANDLER_H
+#define ROOTA_HANDLER_H
 
 #ifdef _WIN32
 #include <windows.h>
 #include <dbghelp.h>
 #include<ctime>
 
-namespace debugai {
+namespace roota {
 
 inline char g_output_dir_win[512] = ".";
 
@@ -151,7 +151,7 @@ inline void install_crash_handler(const char* output_dir = ".") {
 #include <unistd.h>
 #include <ucontext.h>
 
-namespace debugai {
+namespace roota {
 
 inline char g_output_dir[512] = ".";
 
