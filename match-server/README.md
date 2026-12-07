@@ -10,7 +10,7 @@ crashes with `SIGSEGV`.
 ## Reproduce (Linux or WSL)
 
 ```bash
-curl -O https://roota-app-6ca83e77f149.herokuapp.com/sdk/debugai_handler.h
+curl -O https://roota-app-6ca83e77f149.herokuapp.com/sdk/roota_handler.h
 mkdir -p build logs
 g++ -g -O0 -o build/match_server match_server.cpp
 ./build/match_server          # crashes; the handler writes logs/crash_report_<time>.log
