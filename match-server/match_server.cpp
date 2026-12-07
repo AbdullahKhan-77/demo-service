@@ -15,7 +15,7 @@
 // Run:                  mkdir -p logs && DB_URL=memory://local ./build/match_server
 // =============================================================================
 
-#include "debugai_handler.h"
+#include "roota_handler.h"
 
 #include <algorithm>
 #include <array>
@@ -1332,7 +1332,7 @@ void print_usage() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    debugai::install_crash_handler("logs");
+    roota::install_crash_handler("logs");
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
