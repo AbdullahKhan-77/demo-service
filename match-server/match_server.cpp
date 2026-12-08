@@ -83,7 +83,7 @@ private:
     static std::string timestamp() {
         std::time_t now = std::time(nullptr);
         std::tm local{};
-        localtime_r(&now, &local);
+        local = *std::localtime(&now);
         char buffer[32];
         std::strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &local);
         return buffer;
