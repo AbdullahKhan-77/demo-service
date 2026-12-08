@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -41,13 +42,31 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace match {
 
 // -----------------------------------------------------------------------------
 // Logging
 // -----------------------------------------------------------------------------
 
-enum class Level { Debug = 0, Info = 1, Warn = 2, Error = 3 };
+// Lines look like glog output:
+//   I1208 14:22:31.482913  4412 match_server.cpp:343] message
+// severity letter, month+day, time with microseconds, process id, source line.
+
+enum class Level { Debug = 0, Info = 1, Warning = 2, Error = 3 };
+
+inline int current_pid() {
+#ifdef _WIN32
+    return _getpid();
+#else
+    return static_cast<int>(getpid());
+#endif
+}
 
 class Logger {
 public:
@@ -57,52 +76,64 @@ public:
     }
 
     void set_level(Level level) { level_ = level; }
-    Level level() const { return level_; }
+    bool enabled(Level level) const { return static_cast<int>(level) >= static_cast<int>(level_); }
 
-    void log(Level level, const std::string& component, const std::string& message) {
-        if (static_cast<int>(level) < static_cast<int>(level_)) {
+    void write(Level level, const char* file, int line, const std::string& message) {
+        if (!enabled(level)) {
             return;
         }
-        std::ostream& out = (level >= Level::Warn) ? std::cerr : std::cout;
-        out << timestamp() << " " << name(level) << " [" << component << "] " << message << std::endl;
+        std::cerr << prefix(level, file, line) << message << '\n';
     }
 
 private:
     Logger() = default;
 
-    static const char* name(Level level) {
-        switch (level) {
-            case Level::Debug: return "DEBUG";
-            case Level::Info:  return "INFO";
-            case Level::Warn:  return "WARNING";
-            case Level::Error: return "ERROR";
-        }
-        return "INFO";
-    }
+    static std::string prefix(Level level, const char* file, int line) {
+        using namespace std::chrono;
+        auto now = system_clock::now();
+        std::time_t seconds = system_clock::to_time_t(now);
+        long micros = static_cast<long>(duration_cast<microseconds>(now.time_since_epoch()).count() % 1000000);
+        std::tm local = *std::localtime(&seconds);
+        char stamp[16];
+        std::strftime(stamp, sizeof(stamp), "%m%d %H:%M:%S", &local);
 
-    static std::string timestamp() {
-        std::time_t now = std::time(nullptr);
-        std::tm local{};
-        local = *std::localtime(&now);
-        char buffer[32];
-        std::strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &local);
-        return buffer;
+        const char* base = std::strrchr(file, '/');
+        const char* back = std::strrchr(file, '\\');
+        if (back != nullptr && (base == nullptr || back > base)) base = back;
+        base = base ? base + 1 : file;
+
+        std::ostringstream out;
+        out << "IIWE"[static_cast<int>(level)] << stamp << '.' << std::setw(6) << std::setfill('0') << micros
+            << ' ' << std::setw(5) << std::setfill(' ') << current_pid() << ' ' << base << ':' << line << "] ";
+        return out.str();
     }
 
     Level level_ = Level::Info;
 };
 
-void log_debug(const std::string& component, const std::string& message) {
-    Logger::instance().log(Level::Debug, component, message);
-}
-void log_info(const std::string& component, const std::string& message) {
-    Logger::instance().log(Level::Info, component, message);
-}
-void log_warn(const std::string& component, const std::string& message) {
-    Logger::instance().log(Level::Warn, component, message);
-}
-void log_error(const std::string& component, const std::string& message) {
-    Logger::instance().log(Level::Error, component, message);
+// Collects one message with operator<< and writes it when the statement ends.
+class LogLine {
+public:
+    LogLine(Level level, const char* file, int line) : level_(level), file_(file), line_(line) {}
+    ~LogLine() { Logger::instance().write(level_, file_, line_, stream_.str()); }
+    std::ostream& stream() { return stream_; }
+
+private:
+    Level level_;
+    const char* file_;
+    int line_;
+    std::ostringstream stream_;
+};
+
+#define LOG_DEBUG   ::match::LogLine(::match::Level::Debug, __FILE__, __LINE__).stream()
+#define LOG_INFO    ::match::LogLine(::match::Level::Info, __FILE__, __LINE__).stream()
+#define LOG_WARNING ::match::LogLine(::match::Level::Warning, __FILE__, __LINE__).stream()
+#define LOG_ERROR   ::match::LogLine(::match::Level::Error, __FILE__, __LINE__).stream()
+
+// The transport layer prints its own lines straight to stdout, in its own format.
+void net_trace(const std::string& message) {
+    std::printf("net: %s\n", message.c_str());
+    std::fflush(stdout);
 }
 
 // -----------------------------------------------------------------------------
@@ -304,7 +335,7 @@ struct Config {
             } else if (auto v = value_of("--region")) {
                 region = to_lower(trim(*v));
             } else {
-                log_warn("config", "ignoring unknown argument " + arg);
+                LOG_WARNING << "ignoring unknown argument '" << arg << "'";
             }
         }
     }
@@ -312,6 +343,8 @@ struct Config {
     void apply_env() {
         if (const char* env = std::getenv("MATCH_REGION")) {
             region = to_lower(trim(env));
+        } else {
+            LOG_INFO << "MATCH_REGION unset, using " << region;
         }
         if (const char* env = std::getenv("MATCH_POOL_SIZE")) {
             pool_size = static_cast<int>(parse_long(env).value_or(pool_size));
@@ -336,11 +369,11 @@ struct Config {
         const char* env = std::getenv("DB_URL");
         db_url = env ? trim(env) : "";
         if (db_url.empty()) {
-            log_warn("config", "DB_URL is not set");
+            LOG_WARNING << "DB_URL is not set";
             return;
         }
         db = new Database(db_url, pool_size);
-        log_info("config", "database ready at " + db_url);
+        LOG_INFO << "database ready at " << db_url;
     }
 
     std::string summary() const {
@@ -398,7 +431,7 @@ public:
         connection->session = config_->db->open_session();
         lease(*connection);
         connections_.push_back(std::move(connection));
-        log_debug("pool", "opened connection " + std::to_string(connections_.back()->id));
+        LOG_DEBUG << "pool: opened connection " << connections_.back()->id;
         return connections_.back().get();
     }
 
@@ -1097,14 +1130,13 @@ public:
 
     void print() const {
         for (const auto& entry : counters_) {
-            log_info("metrics", entry.first + " = " + std::to_string(entry.second));
+            LOG_INFO << "metric " << entry.first << "=" << entry.second;
         }
         for (const auto& entry : histograms_) {
             const Histogram& h = entry.second;
-            log_info("metrics", entry.first + " p50=" + format_duration_ms(h.percentile(50)) +
-                                    " p95=" + format_duration_ms(h.percentile(95)) +
-                                    " p99=" + format_duration_ms(h.percentile(99)) +
-                                    " n=" + std::to_string(h.count()));
+            LOG_INFO << "metric " << entry.first << " p50=" << format_duration_ms(h.percentile(50))
+                     << " p95=" << format_duration_ms(h.percentile(95))
+                     << " p99=" << format_duration_ms(h.percentile(99)) << " n=" << h.count();
         }
     }
 
@@ -1153,10 +1185,13 @@ public:
 
 private:
     void boot() {
-        log_info("server", "match-server 4.8.1 starting (" + config_.summary() + ")");
         if (config_.verbose) {
             Logger::instance().set_level(Level::Debug);
         }
+        LOG_INFO << "config: " << config_.summary();
+        LOG_INFO << "tick budget " << format_fixed(1000.0 / config_.tick_rate, 1) << "ms, "
+                 << config_.match_seconds * config_.tick_rate << " ticks per match";
+        net_trace("listening on 0.0.0.0:7777 (udp), 0.0.0.0:7778 (tcp)");
     }
 
     // Simulates players connecting: each sends a join packet over the wire.
@@ -1169,8 +1204,17 @@ private:
             "raven", "cobra", "panda", "shark", "eagle", "moose", "viper", "hawk"};
         std::normal_distribution<double> skill(1500.0, 180.0);
         std::uniform_int_distribution<int> ping(18, 95);
+        std::mt19937 net_rng(config_.seed + 1);  // peer addresses; kept apart from the game's rng
+        std::uniform_int_distribution<int> octet(2, 254);
+        std::uniform_int_distribution<int> port(49152, 65535);
+        const int soft_ping_limit = 85;
 
         for (int i = 0; i < config_.max_players; ++i) {
+            int fd = 17 + i;
+            std::ostringstream peer;
+            peer << "10." << octet(net_rng) << "." << octet(net_rng) << "." << octet(net_rng) << ":" << port(net_rng);
+            net_trace("accept fd=" + std::to_string(fd) + " peer=" + peer.str());
+
             JoinRequest request;
             request.player_id = static_cast<std::uint32_t>(9900 + i);
             request.name = std::string(adjectives[static_cast<std::size_t>(i) % adjectives.size()]) + "_" +
@@ -1190,24 +1234,37 @@ private:
             players_.add(player);
             matchmaker_.enqueue(player.id);
             metrics_.histogram("player.ping").record(player.ping_ms);
+
+            LOG_INFO << "player " << player.id << " (" << player.name << ") joined, rating "
+                     << format_fixed(player.rating, 0) << ", ping " << player.ping_ms << "ms";
+            if (player.ping_ms > soft_ping_limit) {
+                LOG_WARNING << "player " << player.id << " ping " << player.ping_ms << "ms over soft limit "
+                            << soft_ping_limit << "ms, expect rubber-banding";
+            }
+            if (fd % 11 == 0) {
+                net_trace("fd=" + std::to_string(fd) + " handshake retry 1/3 (no ack in 250ms)");
+            }
         }
-        log_info("lobby", std::to_string(players_.size()) + " players connected, average rating " +
-                              format_fixed(players_.average_rating(), 0));
+        LOG_INFO << players_.size() << " players connected, avg rating " << format_fixed(players_.average_rating(), 0);
     }
 
     void run_matchmaking() {
         int pass = 0;
         while (matchmaker_.waiting() >= static_cast<std::size_t>(config_.match_size) && pass < 50) {
             ++pass;
-            for (MatchPlan& plan : matchmaker_.step()) {
-                log_debug("matchmaker", "match " + std::to_string(plan.match_id) + " formed, spread " +
-                                            format_fixed(plan.rating_spread, 0));
+            std::vector<MatchPlan> formed = matchmaker_.step();
+            if (formed.empty()) {
+                LOG_WARNING << "matchmaker pass " << pass << ": no group within band, "
+                            << matchmaker_.waiting() << " queued, widening";
+            }
+            for (MatchPlan& plan : formed) {
+                LOG_DEBUG << "match " << plan.match_id << " formed, spread " << format_fixed(plan.rating_spread, 0);
                 metrics_.histogram("match.rating_spread").record(plan.rating_spread);
                 plans_.push_back(std::move(plan));
             }
         }
-        log_info("matchmaker", std::to_string(plans_.size()) + " matches formed in " + std::to_string(pass) +
-                                   " passes, " + std::to_string(matchmaker_.waiting()) + " players still waiting");
+        LOG_INFO << "matchmaker: " << plans_.size() << " matches in " << pass << " passes, "
+                 << matchmaker_.waiting() << " left in queue";
     }
 
     void play_matches() {
@@ -1220,8 +1277,14 @@ private:
             }
             metrics_.increment("packets.input", room.packets());
             metrics_.increment("matches.played");
-            results_.push_back(room.result());
-            log_info("room", room.scoreline());
+            MatchResult result = room.result();
+            LOG_INFO << room.scoreline();
+            int margin = std::abs(result.score_a - result.score_b);
+            if (margin > 20) {
+                LOG_WARNING << "match " << result.match_id << " one-sided (margin " << margin
+                            << "), check team balance";
+            }
+            results_.push_back(std::move(result));
         }
     }
 
@@ -1243,12 +1306,12 @@ private:
                 adjust(id, -change_a, winner == 1, result);
             }
         }
-        log_info("ratings", "ratings updated, average now " + format_fixed(players_.average_rating(), 0));
+        LOG_INFO << "ratings updated, avg " << format_fixed(players_.average_rating(), 0);
     }
 
     // Saves every match and each player's rating change.
     void persist_results() {
-        log_info("store", "saving " + std::to_string(results_.size()) + " match results");
+        LOG_INFO << "persisting " << results_.size() << " results";
         for (const MatchResult& result : results_) {
             ScopedTimer timer(metrics_.histogram("store.save"));
             ConnectionLease connection(pool_);
@@ -1266,12 +1329,12 @@ private:
             }
             metrics_.increment("store.matches_saved");
         }
-        log_info("store", "saved " + std::to_string(config_.db->count("matches")) + " matches, pool " + pool_.stats());
+        LOG_INFO << "saved " << config_.db->count("matches") << " matches (" << pool_.stats() << ")";
     }
 
     void report() {
-        log_info("server", "summary: " + std::to_string(metrics_.counter("matches.played")) + " matches, " +
-                               std::to_string(metrics_.counter("packets.input")) + " input packets");
+        LOG_INFO << "done: " << metrics_.counter("matches.played") << " matches, "
+                 << metrics_.counter("packets.input") << " input packets";
         metrics_.print();
         print_leaderboard(5);
     }
@@ -1285,8 +1348,8 @@ private:
                   [](const Player* a, const Player* b) { return a->rating > b->rating; });
         for (std::size_t i = 0; i < std::min(top, ranked.size()); ++i) {
             const Player* p = ranked[i];
-            log_info("leaderboard", std::to_string(i + 1) + ". " + p->name + " " + format_fixed(p->rating, 0) +
-                                        " (" + std::to_string(p->wins) + "W " + std::to_string(p->losses) + "L)");
+            LOG_INFO << "#" << i + 1 << " " << p->name << " " << format_fixed(p->rating, 0) << " ("
+                     << p->wins << "W " << p->losses << "L)";
         }
     }
 
@@ -1342,13 +1405,15 @@ int main(int argc, char** argv) {
         }
     }
 
+    LOG_INFO << "match-server 4.8.1 (built " << __DATE__ << " " << __TIME__ << ")";
+
     match::Config config;
     try {
         config.apply_args(argc, argv);
         config.init();
         config.validate();
     } catch (const std::exception& error) {
-        match::log_error("config", error.what());
+        LOG_ERROR << error.what();
         print_usage();
         return 2;
     }
@@ -1357,7 +1422,7 @@ int main(int argc, char** argv) {
     try {
         return server.run();
     } catch (const std::exception& error) {
-        match::log_error("server", std::string("fatal: ") + error.what());
+        LOG_ERROR << "fatal: " << error.what();
         return 1;
     }
 }
